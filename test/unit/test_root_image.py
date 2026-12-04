@@ -27,6 +27,8 @@ sys.modules.setdefault(
     "orchestrator.archinstall_adapter", types.ModuleType("orchestrator.archinstall_adapter")
 )
 
+from context_fixture import ContextFixture
+
 from orchestrator import phases_impl  # noqa: E402
 
 
@@ -116,7 +118,7 @@ class VerifyRootImageTest(unittest.TestCase):
     HELPER = phases_impl.ROOT_IMAGE_VERIFY_HELPER
 
     def setUp(self):
-        self.ctx = types.SimpleNamespace(state_dir=Path("/nonexistent"))
+        self.ctx = ContextFixture(state_dir=Path("/nonexistent"))
         self.infos = []
         patch = mock.patch.object(phases_impl, "info", side_effect=self.infos.append)
         patch.start()
@@ -376,8 +378,22 @@ class PrepareInstallTargetTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
+    def test_zfs_verifies_medium_before_creating_the_pool(self):
+        from orchestrator import zfs_storage
+
+        ctx = ContextFixture(storage={"filesystem": "zfs"})
+        with mock.patch.object(zfs_storage, "prepare", side_effect=lambda ctx: self.calls.append("zfs_prepare")):
+            phases_impl.prepare_install_target(ctx)
+        self.assertEqual(self.calls, ["verify_install_medium", "zfs_prepare"])
+
+        with mock.patch.object(phases_impl, "verify_install_medium", side_effect=RuntimeError("corrupt medium")), \
+                mock.patch.object(zfs_storage, "prepare") as prepare:
+            with self.assertRaisesRegex(RuntimeError, "corrupt medium"):
+                phases_impl.prepare_install_target(ctx)
+            prepare.assert_not_called()
+
     def full_disk(self, disk_encryption, user_credentials):
-        return types.SimpleNamespace(
+        return ContextFixture(
             is_protected=False, target=Path("/mnt"), omarchy_install={},
             user_configuration={"disk_config": {**btrfs_root_layout(), "disk_encryption": disk_encryption}},
             user_credentials=user_credentials,
@@ -409,7 +425,7 @@ class PrepareInstallTargetTest(unittest.TestCase):
         self.assertEqual(self.calls, ["verify_root_image_layout"] * 4)
 
     def test_protected_checks_real_mounts_then_image(self):
-        ctx = types.SimpleNamespace(
+        ctx = ContextFixture(
             is_protected=True, target=Path("/mnt"), omarchy_install={"storage": {"luks_uuid": "dead-beef"}},
             user_configuration={"disk_config": {"config_type": "pre_mounted_config"}},
         )
@@ -431,7 +447,7 @@ class VerifyPreMountedRootEmptyTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.ctx = types.SimpleNamespace(
+        self.ctx = ContextFixture(
             is_protected=True, target=Path("/mnt"), state_dir=Path(tmp.name) / "state",
             omarchy_install={"storage": {"luks_uuid": "dead-beef"}},
             user_configuration={"disk_config": {"config_type": "pre_mounted_config"}},
@@ -522,7 +538,7 @@ class FinishRootImageTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.ctx = types.SimpleNamespace(target=Path(self.tmp.name) / "mnt")
+        self.ctx = ContextFixture(target=Path(self.tmp.name) / "mnt")
         self.packages = {"limine", "omarchy-keyring", "omarchy"}
         self.calls = []
         def fake_run(cmd, **kw):
@@ -578,7 +594,7 @@ class TargetKeyringUnitTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.target = Path(self.tmp.name) / "mnt"
         self.state_dir = Path(self.tmp.name) / "run"
-        self.ctx = types.SimpleNamespace(target=self.target, state_dir=self.state_dir, state={})
+        self.ctx = ContextFixture(target=self.target, state_dir=self.state_dir, state={})
         self.runs = []
         self.popens = []
 

@@ -269,6 +269,10 @@ pacman-key --lsign-key 40DFB630FF42BCFFB047046CF0134EE680CAC571
 pacman --config "$online_pacman_conf" --noconfirm -Sy omarchy-keyring
 wait "$image_write_gcc_pid"
 
+ARCHZFS_KEY=3A9917BF0DED5C13F69AC68FABEC0A1208037BE9
+pacman-key --recv-keys "$ARCHZFS_KEY"
+pacman-key --lsign-key "$ARCHZFS_KEY"
+
 # Put OPR first in the container too so makepkg resolves the same overrides
 # as the online installer configuration.
 if ! grep -q '^\[omarchy\]' /etc/pacman.conf; then
@@ -463,6 +467,14 @@ fi
 # trees and drop them in the offline mirror. Otherwise pacman -Syw below
 # downloads the published versions from the omarchy network mirror.
 if [[ -d /omarchy-source && -d /omarchy-pkgs ]]; then
+  if [[ ! -f /omarchy-source/install/config/zfs.sh ]]; then
+    echo "ERROR: local Omarchy source does not provide Quattro-on-ZFS setup" >&2
+    exit 1
+  fi
+  if [[ $OMARCHY_ARCH == x86_64 ]]; then
+    touch "$build_cache_dir/airootfs/usr/share/omarchy-iso/zfs-capable"
+  fi
+  pacman-key --export "$ARCHZFS_KEY" >"$build_cache_dir/airootfs/usr/share/omarchy-iso/archzfs.gpg"
   bash /builder/build-omarchy-packages.sh "$offline_mirror_dir"
   LOCAL_OMARCHY_BUILD=1
   # A rebuild of the same revision produces the same filename with different
@@ -510,6 +522,7 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
 else
   # linux-t2 is the live kernel on a Mac (configs/grub/grub.cfg).
   arch_packages=("$OMARCHY_KERNEL" linux-t2 git gum jq openssl plymouth ttfx terminus-font tzupdate omarchy-keyring "$OMARCHY_SETTINGS_PACKAGE" lvm2 cryptsetup parted kmscon noto-fonts-cjk ttf-jetbrains-mono-nerd-basic)
+  arch_packages+=("$OMARCHY_KERNEL-headers" linux-t2-headers gptfdisk dkms zfs-utils zfs-dkms)
 fi
 live_packages_file="$build_cache_dir/packages.$OMARCHY_ARCH"
 printf '%s\n' "${arch_packages[@]}" >> "$live_packages_file"
@@ -581,8 +594,8 @@ extract_runtime_metadata() {
 
 # Build the offline mirror: everything pacstrap might want during the target
 # install. With --local-source, the omarchy* packages we just built are
-# already in the mirror and we filter them out below. Without it, pacman -Sw
-# pulls the published omarchy* from the network mirror like any other package.
+# already in the mirror and a local repository supplies them. Without it,
+# pacman -Syw pulls the published omarchy* like any other package.
 if [[ -d /omarchy-source ]]; then
   base_pkg_lists=(/omarchy-source/install/omarchy-base.packages /omarchy-source/install/omarchy-other.packages)
   setup_form=/omarchy-source/install/provisioning/setup-form.sh
@@ -933,20 +946,14 @@ if [[ -n ${LOCAL_OMARCHY_BUILD:-} ]]; then
   mapfile -t target_packages < <(printf '%s\n' "${target_packages[@]}" "${local_depends[@]}" | sort -u)
 fi
 
-# With --local-source we already built these omarchy* packages directly into
-# the mirror; strip them from the pacman -Syw list so it doesn't try to fetch
-# the published versions on top.
+
+# Resolve local artifacts and their dependencies before the online repositories.
 if [[ -n ${LOCAL_OMARCHY_BUILD:-} ]]; then
-  mapfile -t all_packages < <(
-    printf '%s\n' "${all_packages[@]}" |
-      grep -Fxv -f <(printf '%s\n' "${local_packages[@]}") || true
-  )
-  # They are in the image, so never shipped; and the online db the closure is
-  # resolved against does not know the local builds.
-  mapfile -t target_packages < <(
-    printf '%s\n' "${target_packages[@]}" |
-      grep -Fxv -f <(printf '%s\n' "${local_packages[@]}") || true
-  )
+  local_repo_dir=$(mktemp -d /tmp/omarchy-local-repo.XXXXXX)
+  bash /builder/prepare-local-repo.sh "$offline_mirror_dir" "$local_repo_dir" \
+    "$online_pacman_conf" "$local_repo_dir/pacman.conf" \
+    "${image_local_packages[@]}"
+  online_pacman_conf="$local_repo_dir/pacman.conf"
 fi
 
 # A package name the lists carry but no repository offers any more makes
@@ -1067,6 +1074,7 @@ if ! resolved_package_files="$(
   pacman --config "$online_pacman_conf" --noconfirm \
     --dbpath /tmp/offlinedb -S --print --print-format '%f' "${all_packages[@]}"
 )"; then
+  printf '%s\n' "$resolved_package_files" >&2
   echo "ERROR: could not resolve the package files required by the offline mirror" >&2
   exit 1
 fi
@@ -1165,7 +1173,10 @@ rebuild_offline_repo_db
 # first boot.
 # omarchy-apply-system still installs more from omarchy-other.packages as the
 # hardware dictates.
-per_machine_packages=(alsa-firmware sof-firmware tailscale)
+# ZFS is installed from the complete offline mirror, not this Btrfs image.
+# T2 headers belong with the T2 kernel selected on that hardware; installing
+# them alone creates a modules directory without the kernel's pkgbase.
+per_machine_packages=(alsa-firmware sof-firmware tailscale linux-t2-headers dkms zfs-dkms zfs-utils)
 
 # On aarch64 the image also holds what the x86_64 runtime pulls in by
 # dependency and the aarch64 one does not: the Limine/Snapper stack, which UEFI
@@ -1297,6 +1308,11 @@ if [[ -n $boot_swap_package ]]; then
   installable_files+=$'\n'"$swap_files"
 fi
 shipped_list="$build_cache_dir/airootfs/usr/share/omarchy-iso/offline-mirror.shipped"
+if [[ -f $build_cache_dir/airootfs/usr/share/omarchy-iso/zfs-capable ]]; then
+  # ZFS bootstraps from packages rather than copying the Btrfs image.
+  # Keep the entire target closure, including the locally built runtime.
+  printf '%s\n' "$installable_files" | sort -u >"$shipped_list"
+else
 # archlinuxarm-keyring stays too, with its signature: on aarch64 validate_boot
 # checks the target keyring against them (_validate_package_signing).
 awk -F'\t' '
@@ -1304,10 +1320,11 @@ awk -F'\t' '
   FILENAME == ARGV[2] { image[$1 "\t" $2] = 1; next }
   (!(($1 "\t" $2) in image) && ($3 in installable)) || $1 == "archlinuxarm-keyring" { print $3 }
 ' <(printf '%s\n' "$installable_files") <(printf '%s\n' "$image_resolved") <(mirror_package_index) | sort -u >"$shipped_list"
+fi
 # grep -c exits 1 on no match; the count check below wants the 0.
 shipped_count=$(grep -c . "$shipped_list" || true)
 mirror_count=$(mirror_package_index | wc -l)
-if (( shipped_count == 0 || shipped_count >= mirror_count )); then
+if (( shipped_count == 0 || shipped_count > mirror_count )); then
   echo "ERROR: the shipped-mirror selection looks wrong: $shipped_count of $mirror_count packages" >&2
   exit 1
 fi

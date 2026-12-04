@@ -101,6 +101,7 @@ class KeyringBeforeSystemFinalizerTest(unittest.TestCase):
             helper.parent.mkdir(parents=True)
             helper.write_text('[[ ${OMARCHY_KEYRING_MANAGED_BY_ISO:-0} == "1" ]] && return 0\n')
         ctx = mock.Mock()
+        ctx.is_zfs = False
         ctx.defer_provisioning = False
         ctx.username = "omarchy"
         ctx.target = tmp

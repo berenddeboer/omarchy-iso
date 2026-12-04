@@ -161,6 +161,11 @@ class LimineDefaultsTest(unittest.TestCase):
             phases_impl._write_pre_mounted_limine_defaults(ctx)
         return (ctx.target / "etc" / "default" / "limine").read_text()
 
+    def test_zfs_root_writes_native_cmdline_without_luks_crypttab(self):
+        install = {"mode": "full_disk", "storage": {"filesystem": "zfs", "root_dataset": "zroot/ROOT/default"}}
+        self.assertIn("root=ZFS=zroot/ROOT/default", self.write_defaults(install))
+        self.assertFalse((self.dir / "target/etc/crypttab.initramfs").exists())
+
     def test_protected_install_writes_enable_limine_fallback_yes(self):
         text = self.write_defaults(json.loads(json.dumps(PROTECTED_INSTALL)))
         self.assertIn("ENABLE_LIMINE_FALLBACK=yes", text)

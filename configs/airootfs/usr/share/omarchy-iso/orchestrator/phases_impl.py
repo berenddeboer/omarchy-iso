@@ -330,6 +330,8 @@ def _install_disk(ctx: InstallContext) -> str | None:
     for mod in config.get("disk_config", {}).get("device_modifications", []):
         if mod.get("wipe"):
             return mod.get("device")
+    if ctx.storage.get("wipe"):
+        return ctx.storage.get("disk")
     return None
 
 
@@ -347,6 +349,11 @@ def prepare_install_target(ctx: InstallContext) -> None:
     image, its checksum, a layout the image can land on and its encryption
     are all checked here, where failing costs nothing. The disk is released
     last."""
+    if getattr(ctx, "is_zfs", False):
+        verify_install_medium(ctx)
+        from . import zfs_storage
+        zfs_storage.prepare(ctx)
+        return
     if free_space_plan(ctx) is not None:
         verify_install_medium(ctx)
         validate_free_space_plan(ctx)
@@ -747,8 +754,9 @@ def arch_install_system(ctx: InstallContext) -> None:
         # it still overlaps boot/system setup and finishes before @factory.
         if (getattr(ctx, "state", None) or {}).get("luks_deferred_keyslots") and _can_overlap_luks_with_image_write():
             _start_luks_keyslot_enroll(ctx)
-        with _time_step("STEP.install_root_image"), time_substep(ctx, "Write root image"):
-            _install_root_image(ctx)
+        if not getattr(ctx, "is_zfs", False):
+            with _time_step("STEP.install_root_image"), time_substep(ctx, "Write root image"):
+                _install_root_image(ctx)
         with _time_step("STEP.boot_beside_windows"):
             _boot_beside_windows(ctx)
         _start_luks_keyslot_enroll(ctx)
@@ -781,18 +789,8 @@ def arch_install_system(ctx: InstallContext) -> None:
         # unmounts /mnt. Bootloader setup stays after package installation so
         # UEFI BootOrder is never modified before package deltas succeed.
         kb_layout = config.locale_config.kb_layout if config.locale_config else ""
-        try:
-            # Fallback if prepare_live did not already start the staged keyring
-            # unit (e.g., when live /usr/share/pacman/keyrings was incomplete or
-            # arch_install_system was invoked directly). No-op if already running.
-            _start_target_keyring_init(ctx)
 
-            if not pre_mounted:
-                installer.generate_key_files()
-
-            if config.mirror_config:
-                installer.set_mirrors(mirror_handler, config.mirror_config, on_target=False)
-
+        def configure_target() -> None:
             with _time_step("STEP.configure_keyboard"):
                 if not configure_keyboard(
                     installer.target, kb_layout,
@@ -829,6 +827,21 @@ def arch_install_system(ctx: InstallContext) -> None:
                     _write_pre_mounted_fstab(ctx)
                 else:
                     installer.genfstab()
+
+        try:
+            # Fallback if prepare_live did not already start the staged keyring
+            # unit (e.g., when live /usr/share/pacman/keyrings was incomplete or
+            # arch_install_system was invoked directly). No-op if already running.
+            _start_target_keyring_init(ctx)
+
+            if not pre_mounted:
+                installer.generate_key_files()
+
+            if config.mirror_config:
+                installer.set_mirrors(mirror_handler, config.mirror_config, on_target=False)
+
+            if not getattr(ctx, "is_zfs", False):
+                configure_target()
         finally:
             if layer_thread is not None:
                 with _time_step("STEP.join_platform_layer"):
@@ -882,6 +895,11 @@ def arch_install_system(ctx: InstallContext) -> None:
                     with _time_step(f"STEP.kernel_headers ({' '.join(missing_headers)})"):
                         installer.add_additional_packages(missing_headers)
 
+                if getattr(ctx, "is_zfs", False):
+                    installer.add_additional_packages(_runtime_package_list(ctx))
+                    subprocess.run(["systemd-machine-id-setup", f"--root={ctx.target}"], check=True)
+                    configure_target()
+
                 # The image holds the plain default set. A board with a default set
                 # of its own (the RTX Spark, the Snapdragon laptops) gets what that set
                 # adds, in this masked-hooks transaction like the rest of the delta.
@@ -899,7 +917,11 @@ def arch_install_system(ctx: InstallContext) -> None:
             info("› creating user (with /etc/skel populated)")
             if config.auth_config and config.auth_config.users:
                 with _time_step("STEP.create_users"), time_substep(ctx, "Create user"):
-                    _create_users_with_reflink_skel(ctx, installer, config.auth_config.users)
+                    if getattr(ctx, "is_zfs", False):
+                        installer.create_users(config.auth_config.users)
+                        _seed_zfs_user_home(ctx)
+                    else:
+                        _create_users_with_reflink_skel(ctx, installer, config.auth_config.users)
             _run_layer_scriptlets(ctx)
 
             if config.app_config:
@@ -2256,7 +2278,8 @@ def _systemd_boot_possible(ctx: InstallContext) -> bool:
     kernels = (getattr(ctx, "user_configuration", None) or {}).get("kernels") or []
     boot = (getattr(ctx, "omarchy_install", None) or {}).get("boot") or {}
     return (
-        boot.get("loader", os.environ.get("OMARCHY_ISO_BOOT_LOADER", "systemd-boot")) != "limine"
+        not getattr(ctx, "is_zfs", False)
+        and boot.get("loader", os.environ.get("OMARCHY_ISO_BOOT_LOADER", "systemd-boot")) != "limine"
         and platform.machine() in ("x86_64", "aarch64")
         and any(not p.name.endswith(".sig") for p in OFFLINE_MIRROR.glob(f"{SYSTEMD_BOOT_STACK}-[0-9]*.pkg.tar.*"))
         and arch.has_uefi()
@@ -3106,6 +3129,23 @@ def _drop_archinstall_zram_conf(ctx: InstallContext) -> None:
     zram_conf.unlink(missing_ok=True)
 
 
+def _seed_zfs_user_home(ctx: InstallContext) -> None:
+    """Archinstall skips /etc/skel when the mounted ZFS home already exists."""
+    from . import zfs_storage
+
+    zfs_storage.validate_mounts(ctx)
+    source = ctx.target / "etc/skel"
+    destination = ctx.target / "home" / ctx.username
+    subprocess.run(["cp", "-a", f"{source}/.", str(destination)], check=True)
+    subprocess.run(
+        ["arch-chroot", str(ctx.target), "chown", "-R", f"{ctx.username}:{ctx.username}", f"/home/{ctx.username}"],
+        check=True,
+    )
+    shell_config = destination / ".config/omarchy/shell.json"
+    if not shell_config.exists():
+        raise RuntimeError(f"ZFS home was not seeded from /etc/skel: {shell_config} missing")
+
+
 def _mount_offline_package_cache(ctx: InstallContext) -> None:
     """Let pacstrap consume bundled packages without copying them first.
 
@@ -3222,6 +3262,28 @@ def _write_language_marker(ctx: InstallContext) -> None:
     marker.chmod(0o644)
 
 
+def _runtime_package_list(ctx: InstallContext) -> list[str]:
+    """The complete runtime for a ZFS target without a copied root image."""
+    base_pkgs_file = Path("/usr/share/omarchy-iso/omarchy-base.packages")
+    pkgs = [
+        "base-devel", "git", "limine", "efibootmgr", "omarchy-keyring", "lua51", "luarocks",
+        _omarchy_runtime_package(), _omarchy_settings_package(), _omarchy_nvim_package(),
+    ]
+    for raw in base_pkgs_file.read_text().splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s not in pkgs:
+            pkgs.append(s)
+    if getattr(ctx, "is_zfs", False):
+        kernel = ctx.storage.get("kernel") or (ctx.user_configuration.get("kernels") or ["linux"])[0]
+        headers = f"{kernel}-headers"
+        for package in ("dkms", headers, "zfs-utils", "zfs-dkms"):
+            if package not in pkgs:
+                pkgs.append(package)
+    return pkgs
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Install intent helpers: normalize the Omarchy-specific part of the
 # configurator JSON so full-disk and pre-mounted installs feed the same boot
@@ -3319,9 +3381,20 @@ def _esp_device(ctx: InstallContext) -> str:
 
 def _write_pre_mounted_fstab(ctx: InstallContext) -> None:
     boot = _boot_intent(ctx)
+    esp_mount = boot["esp_mount"]
+
+    if getattr(ctx, "is_zfs", False):
+        lines = [
+            "# /etc/fstab — generated by Omarchy ISO",
+            "# ZFS datasets use native mountpoints; only the ESP belongs here.",
+            f"UUID={_blkid_uuid(_esp_device(ctx))}  {esp_mount}  vfat  umask=0077  0 2",
+            "",
+        ]
+        (ctx.target / "etc" / "fstab").write_text("\n".join(lines))
+        return
+
     btrfs_dev = _btrfs_root_device(ctx)
     btrfs_uuid = _blkid_uuid(btrfs_dev)
-    esp_mount = boot["esp_mount"]
 
     btrfs_opts = "noatime,compress=zstd:1,subvol="
     xbootldr = _storage_intent(ctx).get("xbootldr_device")
@@ -3372,6 +3445,8 @@ CONSOLE_NO_ANSI_QUERY = "systemd.tty.term.console=dumb"
 
 def _build_pre_mounted_cmdline(ctx: InstallContext) -> str:
     storage = _storage_intent(ctx)
+    if getattr(ctx, "is_zfs", False):
+        return f"root=ZFS={storage['root_dataset']} zfs_boot_only=1 zswap.enabled=0 rw"
     return (
         f"cryptdevice=UUID={storage['luks_uuid']}:omarchy_root:allow-discards,no-read-workqueue "
         f"root={_btrfs_root_device(ctx)} zswap.enabled=0 "
@@ -3383,7 +3458,8 @@ def _write_pre_mounted_limine_defaults(ctx: InstallContext) -> None:
     boot = _boot_intent(ctx)
     cmdline = _build_pre_mounted_cmdline(ctx)
 
-    _write_pre_mounted_crypttab(ctx)
+    if not getattr(ctx, "is_zfs", False):
+        _write_pre_mounted_crypttab(ctx)
     _write_limine_defaults(
         ctx,
         cmdline,
@@ -3882,6 +3958,21 @@ def _run_target_setup_command(ctx: InstallContext, cmd: list[str], *, user: str 
 
 
 def run_system_finalizer(ctx: InstallContext) -> None:
+    if getattr(ctx, "is_zfs", False):
+        _join_target_keyring_init(ctx)
+        key = Path("/usr/share/omarchy-iso/archzfs.gpg")
+        if not key.exists():
+            raise RuntimeError("ArchZFS signing key is missing from the ISO")
+        target_key = ctx.target / "root/archzfs.gpg"
+        target_key.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(key, target_key)
+        subprocess.run(["arch-chroot", str(ctx.target), "pacman-key", "--add", "/root/archzfs.gpg"], check=True)
+        subprocess.run([
+            "arch-chroot", str(ctx.target), "pacman-key", "--lsign-key",
+            "3A9917BF0DED5C13F69AC68FABEC0A1208037BE9",
+        ], check=True)
+        target_key.unlink(missing_ok=True)
+
     if ctx.defer_provisioning:
         cmd = ["/usr/bin/omarchy-apply-system", "--defer-provisioning", "--first-install"]
     else:
@@ -5665,9 +5756,10 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
     if not esp_root.is_dir():
         raise RuntimeError(f"Limine ESP_PATH does not exist in target: {esp_root}")
 
-    snapper_root = ctx.target / "etc" / "snapper" / "configs" / "root"
-    if not snapper_root.exists():
-        raise RuntimeError(f"{snapper_root} missing")
+    if not getattr(ctx, "is_zfs", False):
+        snapper_root = ctx.target / "etc" / "snapper" / "configs" / "root"
+        if not snapper_root.exists():
+            raise RuntimeError(f"{snapper_root} missing")
 
     limine_conf = esp_root / "limine.conf"
     if not limine_conf.exists():
@@ -5852,7 +5944,8 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
                  "building the UKI on this machine so its initramfs carries it")
 
     skip_prebuilt = (
-        not uki_enabled
+        getattr(ctx, "is_zfs", False)
+        or not uki_enabled
         or prebuilt_kernel_unreadable
         or prebuilt_kernel_removed
         or bool(added_modules)
@@ -5979,11 +6072,12 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
                 check=True,
             )
 
-    subprocess.run(
-        ["btrfs", "quota", "disable", str(ctx.target)],
-        check=False,
-        capture_output=True,
-    )
+    if not getattr(ctx, "is_zfs", False):
+        subprocess.run(
+            ["btrfs", "quota", "disable", str(ctx.target)],
+            check=False,
+            capture_output=True,
+        )
     if "Omarchy" not in limine_conf.read_text():
         raise RuntimeError(f"{limine_conf} has no Omarchy entry")
     # limine-mkinitcpio wrote the entry itself, so its cmdline is checked
@@ -6171,9 +6265,8 @@ def _read_omarchy_mirror() -> str:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# configure_login: point greetd's login screen at the install's user. Every
-# install is encrypted and autologins, because the LUKS prompt is the auth
-# boundary.
+# configure_login: LUKS authenticates at boot; ZFS authenticates at greetd
+# so PAM can unlock the user's encrypted home.
 # ─────────────────────────────────────────────────────────────────────────────
 
 def configure_login(ctx: InstallContext) -> None:
@@ -6184,7 +6277,7 @@ def configure_login(ctx: InstallContext) -> None:
         # Uncaptured, so a refusal ("no such user") shows in the install log.
         subprocess.run(
             [str(ctx.target / "usr" / "bin" / "omarchy-system-login"), "--root", str(ctx.target),
-             ctx.username, "--autologin"],
+             ctx.username, *([] if getattr(ctx, "is_zfs", False) else ["--autologin"])],
             check=True,
         )
 
@@ -6526,6 +6619,9 @@ def _validate_limine_boot(ctx: InstallContext, boot: dict, storage: dict, esp_mo
     if not limine_conf.exists():
         raise RuntimeError(f"{limine_conf} missing")
     limine_conf_text = limine_conf.read_text()
+    if getattr(ctx, "is_zfs", False):
+        from . import zfs_storage
+        zfs_storage.validate_target(ctx, limine_conf_text)
     if "Omarchy" not in limine_conf_text:
         raise RuntimeError(f"{limine_conf} has no Omarchy entry")
 
@@ -6537,7 +6633,7 @@ def _validate_limine_boot(ctx: InstallContext, boot: dict, storage: dict, esp_mo
 
     # cryptdevice= has to reach the next limine-mkinitcpio rebuild: through
     # the entry in limine.conf, or through /etc/kernel/cmdline.
-    if "cryptdevice=" not in limine_conf_text and "cryptdevice=" not in kernel_cmdline.read_text():
+    if not getattr(ctx, "is_zfs", False) and "cryptdevice=" not in limine_conf_text and "cryptdevice=" not in kernel_cmdline.read_text():
         raise RuntimeError(f"Encrypted install but neither {limine_conf} nor {kernel_cmdline} has cryptdevice=")
 
     default_limine = ctx.target / "etc" / "default" / "limine"
@@ -6551,7 +6647,7 @@ def _validate_limine_boot(ctx: InstallContext, boot: dict, storage: dict, esp_mo
             raise RuntimeError(f"{limine_binary} missing or empty")
 
         if not _limine_uki_enabled(config_text):
-            _validate_linux_boot_entry(esp_mount, limine_conf_text)
+            _validate_linux_boot_entry(esp_mount, limine_conf_text, not getattr(ctx, "is_zfs", False))
         else:
             # Hardware packages (omarchy-hw-intel-ptl, …) can swap the configured
             # kernel out mid-install, so trust what's on disk over what we asked
@@ -6711,7 +6807,7 @@ def _validate_platform_boot_entries(limine_conf_text: str, arm_platform: str, ke
             )
 
 
-def _validate_linux_boot_entry(esp_mount: Path, config_text: str) -> None:
+def _validate_linux_boot_entry(esp_mount: Path, config_text: str, requires_luks: bool = True) -> None:
     """Check the kernel and initramfs that limine-entry-tool copied to the ESP."""
     # limine-entry-tool writes an indented //<kernel> entry per kernel under
     # /+Omarchy; deeper entries belong to snapshots.
@@ -6736,7 +6832,7 @@ def _validate_linux_boot_entry(esp_mount: Path, config_text: str) -> None:
         cmdline = re.search(r"(?m)^\s*cmdline:\s*(.*)$", entry)
         if not cmdline or not re.search(r"(?:^|\s)root=\S+", cmdline.group(1)):
             continue
-        if not re.search(r"(?:^|\s)cryptdevice=\S+", cmdline.group(1)):
+        if requires_luks and not re.search(r"(?:^|\s)cryptdevice=\S+", cmdline.group(1)):
             continue
         kernel = re.findall(r"(?m)^\s*path:\s*(\S+)\s*$", entry)
         modules = re.findall(r"(?m)^\s*module_path:\s*(\S+)\s*$", entry)
@@ -7254,3 +7350,10 @@ def cleanup_protected_state(ctx: InstallContext) -> None:
         info(f"release: {line}")
 
     rollback_free_space_parts(ctx)
+
+def cleanup_storage_state(ctx: InstallContext, *, success: bool) -> None:
+    if getattr(ctx, "is_zfs", False):
+        from . import zfs_storage
+        zfs_storage.cleanup(ctx)
+    elif not success:
+        cleanup_protected_state(ctx)
