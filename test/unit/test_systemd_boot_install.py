@@ -111,6 +111,28 @@ class SystemdBootInstallTest(unittest.TestCase):
     def test_uefi_x86_installs_get_systemd_boot(self):
         self.assertEqual(phases._boot_loader(self.ctx), "systemd-boot")
 
+    def test_zfs_builds_live_ukis_without_snapper_or_a_btrfs_store(self):
+        self.ctx.is_zfs = True
+        storage = self.ctx.omarchy_install["storage"]
+        storage.update(filesystem="zfs", root_dataset="zroot/ROOT/default")
+        self.assertEqual(phases._boot_loader(self.ctx), "systemd-boot")
+        self.installed()
+        cmdline = phases._build_pre_mounted_cmdline(self.ctx)
+        self.write("etc/kernel/cmdline", cmdline + "\n")
+        self.write("etc/fstab", "UUID=x /boot vfat umask=0077 0 2\n")
+        self.write("var/lib/omarchy/boot/state", "zfs_root=zroot/ROOT/default\nphase=active\n")
+        self.write(f"boot/EFI/Linux/omarchy-{MACHINE_ID[:8]}-linux-omarchy-abc123.efi", uki(cmdline.encode()))
+        with mock.patch.object(phases, "_prebuilt_initramfs_for_systemd_boot", side_effect=AssertionError):
+            phases.finalize_systemd_boot(self.ctx)
+        self.assertTrue(any("omarchy-boot-switch" in cmd and "install" in cmd for cmd in self.commands))
+        with mock.patch("orchestrator.zfs_storage.validate_target") as validate:
+            self.validate()
+            validate.assert_called_once_with(self.ctx)
+            for wrong in ("root=ZFS=zroot/ROOT/default", cmdline + " root=ZFS=zroot/ROOT/rescue", CMDLINE):
+                self.write(f"boot/EFI/Linux/omarchy-{MACHINE_ID[:8]}-other.efi", uki(wrong.encode()))
+                with self.assertRaisesRegex(RuntimeError, "a boot image needs"):
+                    self.validate()
+
     def test_bios_an_override_or_a_mirror_without_the_stack_keep_limine(self):
         for setup in (
             lambda: setattr(self, "has_uefi", False),

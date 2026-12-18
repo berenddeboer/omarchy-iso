@@ -191,7 +191,7 @@ def validate_mounts(ctx: InstallContext) -> None:
             raise RuntimeError(f"expected {mountpoint} to be ZFS, got {fstype or 'nothing'}")
 
 
-def validate_target(ctx: InstallContext, limine_text: str) -> None:
+def validate_target(ctx: InstallContext) -> None:
     validate_mounts(ctx)
     pool = ctx.storage.get("pool", "zroot")
     root_dataset = ctx.storage["root_dataset"]
@@ -212,9 +212,6 @@ def validate_target(ctx: InstallContext, limine_text: str) -> None:
         actual = _value(["zfs", "get", "-H", "-o", "value", prop, home_dataset])
         if actual != expected:
             raise RuntimeError(f"{home_dataset} {prop} is {actual!r}, expected {expected!r}")
-
-    if f"root=ZFS={root_dataset}" not in limine_text or "zfs_boot_only=1" not in limine_text:
-        raise RuntimeError("Limine config is missing the ZFS root command line")
 
     fstab = (ctx.target / "etc/fstab").read_text()
     records = [line.split() for line in fstab.splitlines() if line.strip() and not line.lstrip().startswith("#")]

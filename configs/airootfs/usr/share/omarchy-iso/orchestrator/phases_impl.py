@@ -2278,8 +2278,7 @@ def _systemd_boot_possible(ctx: InstallContext) -> bool:
     kernels = (getattr(ctx, "user_configuration", None) or {}).get("kernels") or []
     boot = (getattr(ctx, "omarchy_install", None) or {}).get("boot") or {}
     return (
-        not getattr(ctx, "is_zfs", False)
-        and boot.get("loader", os.environ.get("OMARCHY_ISO_BOOT_LOADER", "systemd-boot")) != "limine"
+        boot.get("loader", os.environ.get("OMARCHY_ISO_BOOT_LOADER", "systemd-boot")) != "limine"
         and platform.machine() in ("x86_64", "aarch64")
         and any(not p.name.endswith(".sig") for p in OFFLINE_MIRROR.glob(f"{SYSTEMD_BOOT_STACK}-[0-9]*.pkg.tar.*"))
         and arch.has_uefi()
@@ -4139,6 +4138,8 @@ def _with_boot_store(ctx: InstallContext, command: list[str]) -> list[str]:
     the machine would ship boot images without the change. finalize_systemd_boot's
     omarchy-boot-switch install unmounted the store again. Run with
     private_mounts, so the mount goes with the command's mount namespace."""
+    if getattr(ctx, "is_zfs", False):
+        return ["env", *_systemd_boot_partitions_env(ctx), *command]
     return [
         "env", *_systemd_boot_partitions_env(ctx), "/bin/bash", "-c",
         'mount /var/lib/omarchy/boot || { echo "the boot store at /var/lib/omarchy/boot would not mount" >&2; exit 1; }; exec "$@"',
@@ -5650,7 +5651,8 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
     _skip_unused_t2_preset(ctx)
 
     snapper_root = ctx.target / "etc" / "snapper" / "configs" / "root"
-    if not snapper_root.exists():
+    is_zfs = getattr(ctx, "is_zfs", False)
+    if not is_zfs and not snapper_root.exists():
         raise RuntimeError(f"{snapper_root} missing")
     kernel_cmdline = ctx.target / "etc" / "kernel" / "cmdline"
     if "root=" not in (kernel_cmdline.read_text() if kernel_cmdline.is_file() else ""):
@@ -5673,7 +5675,8 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
     beside_windows = bool(ctx.state.get("windows_esp"))
     staged_initramfs: Path | None = None
     step_label = "BOOT.omarchy-boot-switch install (boot images built on this machine)"
-    prebuilt = _prebuilt_initramfs_for_systemd_boot(ctx)
+    # The image's Btrfs initrd lacks the installed pool's hostid and ZFS hooks.
+    prebuilt = None if is_zfs else _prebuilt_initramfs_for_systemd_boot(ctx)
     try:
         if prebuilt is not None:
             prebuilt_kernel, prebuilt_uki, extra_fw = prebuilt
@@ -5718,11 +5721,12 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
         _check_boot_files_beside_windows(ctx)
         _register_beside_windows(ctx)
 
-    subprocess.run(
-        ["btrfs", "quota", "disable", str(ctx.target)],
-        check=False,
-        capture_output=True,
-    )
+    if not is_zfs:
+        subprocess.run(
+            ["btrfs", "quota", "disable", str(ctx.target)],
+            check=False,
+            capture_output=True,
+        )
 
 
 def finalize_limine_boot(ctx: InstallContext) -> None:
@@ -6577,9 +6581,16 @@ def _validate_systemd_boot(
 
     _check_uki_cmdlines(ctx, storage, images_mount)
 
-    fstab = ctx.target / "etc" / "fstab"
-    if "/var/lib/omarchy/boot" not in (fstab.read_text() if fstab.is_file() else ""):
-        raise RuntimeError(f"{fstab} does not mount the boot store at /var/lib/omarchy/boot")
+    if getattr(ctx, "is_zfs", False):
+        from . import zfs_storage
+        zfs_storage.validate_target(ctx)
+        state = ctx.target / "var/lib/omarchy/boot/state"
+        if f"zfs_root={storage['root_dataset']}" not in state.read_text().splitlines():
+            raise RuntimeError(f"{state} does not identify the installed ZFS root")
+    else:
+        fstab = ctx.target / "etc" / "fstab"
+        if "/var/lib/omarchy/boot" not in (fstab.read_text() if fstab.is_file() else ""):
+            raise RuntimeError(f"{fstab} does not mount the boot store at /var/lib/omarchy/boot")
 
     _validate_uefi_boot_routes(
         esp_mount,
@@ -6601,6 +6612,14 @@ def _check_uki_cmdlines(ctx: InstallContext, storage: dict, images_mount: Path) 
             missing = [param for param in N1X_REQUIRED_CMDLINE if param not in cmdline.split()]
             if missing:
                 raise RuntimeError(f"a boot image's cmdline lacks {' '.join(missing)}; its console would go to the SPCR serial port")
+    if getattr(ctx, "is_zfs", False):
+        for cmdline in cmdlines:
+            tokens = cmdline.split()
+            for expected in (f"root=ZFS={storage['root_dataset']}", "zfs_boot_only=1"):
+                prefix = expected.split("=", 1)[0] + "="
+                if {t for t in tokens if t.startswith(prefix)} != {expected}:
+                    raise RuntimeError(f"a boot image needs {expected}: {cmdline}")
+        return
     if not all("cryptdevice=" in cmdline for cmdline in cmdlines):
         raise RuntimeError("encrypted install but a boot image's cmdline has no cryptdevice=")
     # Where the install knows its LUKS volume, every image unlocks that one and
@@ -6621,7 +6640,9 @@ def _validate_limine_boot(ctx: InstallContext, boot: dict, storage: dict, esp_mo
     limine_conf_text = limine_conf.read_text()
     if getattr(ctx, "is_zfs", False):
         from . import zfs_storage
-        zfs_storage.validate_target(ctx, limine_conf_text)
+        zfs_storage.validate_target(ctx)
+        if f"root=ZFS={storage['root_dataset']}" not in limine_conf_text or "zfs_boot_only=1" not in limine_conf_text:
+            raise RuntimeError("Limine config is missing the ZFS root command line")
     if "Omarchy" not in limine_conf_text:
         raise RuntimeError(f"{limine_conf} has no Omarchy entry")
 

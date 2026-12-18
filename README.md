@@ -7,7 +7,7 @@ This fork's `quattro-on-zfs` branch supports installing Omarchy on **ZFS**, alon
 - Root filesystem: `zroot/ROOT/default`.
 - Native-encrypted home: `zroot/data/home/<user>`, unlocked with the user's login password.
 - Disk-backed ZFS datasets for `/tmp` and `/var/tmp`.
-- Limine boot with ZFS kernel modules and hostid support.
+- systemd-boot on supported UEFI installs, with a unified kernel image built on the target for each kernel. The initramfs includes the ZFS modules and the machine’s hostid.
 
 The root filesystem and system logs are unencrypted. ZFS installs require password login and do not configure hibernation or Btrfs/Snapper snapshots.
 

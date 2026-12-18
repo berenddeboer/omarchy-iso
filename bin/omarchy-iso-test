@@ -1482,7 +1482,13 @@ verify_zfs_install() {
     test -s /etc/zfs/zpool.cache
     test -s /usr/lib/security/pam_zfs_key.so
     test -s /usr/share/omarchy/install/config/zfs/pam-policy.sh
-    grep -Eq \"root=ZFS=zroot/ROOT/default.*zfs_boot_only=1\" /boot/limine.conf
+    grep -wFq root=ZFS=zroot/ROOT/default /proc/cmdline
+    grep -wFq zfs_boot_only=1 /proc/cmdline
+    if [[ \$(omarchy-boot-backend) == systemd-boot ]]; then
+      bootctl --no-pager status | grep -F \"Product: systemd-boot\" >/dev/null
+      omarchy-boot-sync verify
+      test ! -e /boot/limine.conf
+    fi
     grep -Eq \"HOOKS=.*block zfs filesystems\" /etc/mkinitcpio.conf.d/omarchy_hooks.conf
     ! grep -Eq \"fsck|btrfs-overlayfs\" /etc/mkinitcpio.conf.d/omarchy_hooks.conf
     grep -Fq /etc/hostid /etc/mkinitcpio.conf.d/zfs_hostid.conf
