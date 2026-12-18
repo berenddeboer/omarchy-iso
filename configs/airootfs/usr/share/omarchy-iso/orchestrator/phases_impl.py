@@ -871,7 +871,7 @@ def arch_install_system(ctx: InstallContext) -> None:
         _sync_offline_target_db(OFFLINE_MIRROR, ctx.target)
         _mask_mkinitcpio_pacman_hooks(ctx)
         try:
-            info("› installing per-machine packages (mkinitcpio deferred to final Limine UKI build)")
+            info("› installing per-machine packages (mkinitcpio deferred to final UKI build)")
             with time_substep(ctx, "Install packages"):
                 with _time_step("STEP.install_base_delta"):
                     arch.install_base_delta(
@@ -3076,6 +3076,9 @@ DEFERRED_BOOT_HOOKS = (
     "80-limine-efi-deploy.hook",
     "90-limine-mkinitcpio-remove-post.hook",
     "90-mkinitcpio-install.hook",
+    # Installing omarchy-settings during ZFS bootstrap also triggers this
+    # rebuild, before the pool's hostid, boot store and cmdline are ready.
+    "91-omarchy-initcpio-rebuild.hook",
 )
 # Masked during _install_systemd_boot_stack via --hookdir: no daemon runs in
 # the target, _mark_updates_applied disarms ConditionNeedsUpdate before the
@@ -3264,8 +3267,11 @@ def _write_language_marker(ctx: InstallContext) -> None:
 def _runtime_package_list(ctx: InstallContext) -> list[str]:
     """The complete runtime for a ZFS target without a copied root image."""
     base_pkgs_file = Path("/usr/share/omarchy-iso/omarchy-base.packages")
+    # Resolve omarchy-boot to the chosen provider in the first transaction.
+    # Installing Limine first can leave an extra, unbootable UKI on the ESP.
+    boot_package = SYSTEMD_BOOT_STACK if _boot_loader(ctx) == "systemd-boot" else "limine"
     pkgs = [
-        "base-devel", "git", "limine", "efibootmgr", "omarchy-keyring", "lua51", "luarocks",
+        "base-devel", "git", boot_package, "efibootmgr", "omarchy-keyring", "lua51", "luarocks",
         _omarchy_runtime_package(), _omarchy_settings_package(), _omarchy_nvim_package(),
     ]
     for raw in base_pkgs_file.read_text().splitlines():

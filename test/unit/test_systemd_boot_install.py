@@ -111,6 +111,18 @@ class SystemdBootInstallTest(unittest.TestCase):
     def test_uefi_x86_installs_get_systemd_boot(self):
         self.assertEqual(phases._boot_loader(self.ctx), "systemd-boot")
 
+    def test_zfs_bootstraps_with_only_the_selected_boot_stack(self):
+        self.ctx.is_zfs = True
+        self.ctx.storage = self.ctx.omarchy_install["storage"]
+        with mock.patch.object(Path, "read_text", return_value=""):
+            for loader, package, other in (("systemd-boot", "omarchy-boot-systemd", "limine"),
+                                           ("limine", "limine", "omarchy-boot-systemd")):
+                self.ctx.state.clear()
+                self.ctx.omarchy_install["boot"] = {"loader": loader}
+                packages = phases._runtime_package_list(self.ctx)
+                self.assertIn(package, packages)
+                self.assertNotIn(other, packages)
+
     def test_zfs_builds_live_ukis_without_snapper_or_a_btrfs_store(self):
         self.ctx.is_zfs = True
         storage = self.ctx.omarchy_install["storage"]
