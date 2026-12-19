@@ -13,18 +13,19 @@ The root filesystem and system logs are unencrypted. ZFS installs require passwo
 
 ### Download a ZFS ISO
 
-The latest published build is **2026.08.23** for x86_64 UEFI machines (6.5 GB):
+The latest published build is **2026.12.18** for x86_64 UEFI machines (10.8 GB). Use a USB stick of at least 16 GB.
 
-- [Download the Quattro-on-ZFS ISO](https://www.berenddeboer.net/tmp/omarchy-2026.08.23-x86_64-quattro-on-zfs.iso).
-- [Release notes and validation results](https://github.com/berenddeboer/omarchy-iso/releases/tag/zfs-2026.08.23).
+- [Download the Quattro-on-ZFS ISO](https://www.berenddeboer.net/tmp/omarchy-2026.12.18-x86_64-fast-local.iso).
+- [Download the SHA-256 checksum](https://www.berenddeboer.net/tmp/omarchy-2026.12.18-x86_64-fast-local.iso.sha256).
+- [Release notes and validation results](https://github.com/berenddeboer/omarchy-iso/releases/tag/zfs-2026.12.18).
 - [All ZFS releases](https://github.com/berenddeboer/omarchy-iso/releases).
 
-This experimental build predates the current branch. Its ZFS installation and boot, plus encrypted and unencrypted Btrfs installer paths, were validated; the release notes list known desktop acceptance failures.
+This experimental build passed a fresh ZFS install and systemd-boot startup in a UEFI VM, including encrypted home unlock.
 
-After downloading, verify the checksum before writing the ISO to a USB stick:
+After downloading both files to the same directory, verify the ISO before writing it to a USB stick:
 
 ```bash
-echo '0f53fc7eaedd09d833ee881b78237498185bec96a4fc2ffbf4803c18e25584b7  omarchy-2026.08.23-x86_64-quattro-on-zfs.iso' | sha256sum -c -
+sha256sum -c omarchy-2026.12.18-x86_64-fast-local.iso.sha256
 ```
 
 ### Build the current branch
