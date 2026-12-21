@@ -62,21 +62,21 @@ jobs:
     if: github.ref_name == 'quattro-on-zfs'
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           repository: berenddeboer/omarchy
           ref: quattro-on-zfs
           path: .build-sources/omarchy
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@v7.0.1
         with:
           repository: berenddeboer/omarchy-zfs-pkgs
           ref: main
           path: .build-sources/omarchy-zfs-pkgs
           persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - uses: docker/setup-buildx-action@v4.4.1
       - name: Build ZFS ISO
         env:
           OMARCHY_LOCAL_PACKAGES: omarchy-dev omarchy-settings-dev
@@ -84,7 +84,7 @@ jobs:
           ./bin/omarchy-iso-make --no-boot-offer --debug
           --local-source "$GITHUB_WORKSPACE/.build-sources/omarchy"
           "$GITHUB_WORKSPACE/.build-sources/omarchy-zfs-pkgs"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: omarchy-zfs-iso-${{ github.run_number }}
           path: release/*.iso
